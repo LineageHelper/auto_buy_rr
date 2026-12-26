@@ -1,0 +1,20 @@
+name: build
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'res/**', 'build.sh', '.github/workflows/build.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - run: sh build.sh "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "build-$GITHUB_RUN_NUMBER" dist/AutoBuy.exe dist/AutoBuy.exe.sha256
+          --title "Сборка $GITHUB_RUN_NUMBER" --notes "$GITHUB_SHA" --latest
