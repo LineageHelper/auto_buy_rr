@@ -708,11 +708,10 @@ static void PaintMain(HDC dc) {
     RECT side = R(0, 0, 240, 580);
     FillRect(dc, &side, ui::Brush(ui::SIDE));
     DrawIconEx(dc, S(18), S(18), g_icon, S(40), S(40), 0, nullptr, DI_NORMAL);
-    ui::Text(dc, L"AutoBuy", R(68, 16, 160, 26), ui::title, ui::TEXT);
-    ui::Text(dc, L"сборка " + std::to_wstring(APP_BUILD), R(69, 42, 160, 16), ui::small, ui::MUTED);
+    ui::Text(dc, L"AutoBuy", R(68, 24, 160, 28), ui::title, ui::TEXT);
     ui::Text(dc, L"МАКРОСЫ", R(20, 80, 200, 16), ui::small, ui::MUTED);
     Field(dc, 256, 40, 348, L"НАЗВАНИЕ");
-    Field(dc, 616, 40, 172, L"КЛАВИША ЗАПУСКА");
+    Field(dc, 616, 40, 172, L"БИНД ЗАПУСКА");
     Field(dc, 800, 40, 144, L"ПОВТОРЫ (0 = ∞)");
     ui::Round(dc, R(256, 138, 688, 342), S(10), ui::PANEL, ui::BORDER);
     ui::Round(dc, R(256, 532, 484, 36), S(10), ui::SIDE, ui::BORDER);
@@ -756,6 +755,13 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_COMMAND: {
         int id = LOWORD(w), code = HIWORD(w);
         if (!g_loading && ((code == EN_CHANGE && (id == ID_NAME || id == ID_SCRIPT || id == ID_REPEAT || id == ID_HOTKEY)))) g_dirty = true;
+        if (id == ID_HOTKEY && code == EN_CHANGE && !g_loading && g_cur >= 0 && !g_recording) {
+            int hk = (int)SendMessageW(Item(ID_HOTKEY), HKM_GETHOTKEY, 0, 0);
+            std::wstring done = hk ? ui::KeyName(hk) + L" запускает «" + g_macros[g_cur].name + L"»" : std::wstring(L"Бинд снят");
+            Status(done);
+            Commit();   // если клавиша занята, RegisterAll заменит это сообщение
+            return 0;
+        }
         if (id == ID_LIST && code == LBN_SELCHANGE) {
             int sel = (int)SendMessageW(Item(ID_LIST), LB_GETCURSEL, 0, 0);
             Commit();
