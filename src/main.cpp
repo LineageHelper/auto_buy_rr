@@ -7,6 +7,7 @@
 #include <memory>
 #include <thread>
 #include "core.h"
+#include "theme.h"
 #include "updater.h"
 
 #ifndef APP_BUILD
@@ -18,7 +19,8 @@
 
 enum {
     ID_LIST = 100, ID_NAME, ID_HOTKEY, ID_REPEAT, ID_SCRIPT, ID_NEW, ID_DELETE, ID_SAVE,
-    ID_RECORD, ID_PLAY, ID_STOP, ID_CAPTURE, ID_SETTINGS, ID_UPDATE, ID_HELPTEXT, ID_STATUS,
+    ID_RECORD, ID_PLAY, ID_STOP, ID_CAPTURE, ID_SETTINGS, ID_UPDATE, ID_STATUS,
+    ID_CHIP = 130,
     ID_S_REPO = 200, ID_S_AUTO, ID_S_RUN, ID_S_REC, ID_S_STOP, ID_S_TOL, ID_S_SPEED, ID_S_DELAY, ID_S_OK, ID_S_CANCEL,
     ID_T_OPEN = 300, ID_T_STOP, ID_T_EXIT, ID_T_MACRO = 1000
 };
@@ -39,8 +41,7 @@ struct Settings {
 
 static HINSTANCE g_inst;
 static HWND g_wnd, g_settings, g_overlay;
-static HFONT g_font, g_mono;
-static double g_scale = 1.0;
+static bool g_stopOk = true;
 static std::wstring g_exe, g_dir;
 static Settings g_cfg;
 static std::vector<Macro> g_macros;
@@ -63,7 +64,7 @@ static POINT g_from, g_to;
 static bool g_drag;
 static NOTIFYICONDATAW g_nid;
 
-static int S(int v) { return (int)(v * g_scale + 0.5); }
+using ui::S;
 static HWND Item(int id) { return GetDlgItem(g_wnd, id); }
 static std::wstring Text(HWND h) {
     int n = GetWindowTextLengthW(h);
@@ -72,7 +73,10 @@ static std::wstring Text(HWND h) {
     s.resize(wcslen(s.c_str()));
     return s;
 }
-static void Status(const std::wstring& s) { SetWindowTextW(Item(ID_STATUS), s.c_str()); }
+static void Status(const std::wstring& s) {
+    SetWindowTextW(Item(ID_STATUS), s.c_str());
+    InvalidateRect(g_wnd, nullptr, FALSE);
+}
 static void Balloon(const std::wstring& title, const std::wstring& text) {
     NOTIFYICONDATAW n = g_nid;
     n.uFlags = NIF_INFO;
@@ -162,11 +166,12 @@ static void RegisterAll() {
     UnregisterHotKey(g_wnd, HK_STOP);
     for (int i = 0; i < 200; ++i) UnregisterHotKey(g_wnd, HK_MACRO + i);
     std::wstring bad;
-    if (!Register(HK_STOP, g_cfg.hkStop)) bad += L" стоп";
+    g_stopOk = Register(HK_STOP, g_cfg.hkStop);
     if (!Register(HK_RECORD, g_cfg.hkRecord)) bad += L" запись";
     for (int i = 0; i < (int)g_macros.size() && i < 200; ++i)
         if (!Register(HK_MACRO + i, g_macros[i].hotkey)) bad += L" «" + g_macros[i].name + L"»";
     if (!bad.empty()) Status(L"Горячая клавиша занята:" + bad);
+    else if (!g_stopOk) Status(ui::KeyName(g_cfg.hkStop) + L" занята другой программой. Стоп макроса всё равно работает");
 }
 
 // ---------- редактор ----------
@@ -320,7 +325,7 @@ static void StopRecord() {
     UnhookWindowsHookEx(g_kbHook);
     UnhookWindowsHookEx(g_msHook);
     g_recording = false;
-    SetWindowTextW(Item(ID_RECORD), L"● Запись");
+    SetWindowTextW(Item(ID_RECORD), L"Запись");
     SetWindowTextW(Item(ID_SCRIPT), g_rec.c_str());
     CaretToEnd();
     g_dirty = true;
@@ -347,7 +352,7 @@ static void ToggleRecord() {
         return;
     }
     g_recording = true;
-    SetWindowTextW(Item(ID_RECORD), L"■ Стоп запись");
+    SetWindowTextW(Item(ID_RECORD), L"Стоп запись");
     for (int id : {ID_LIST, ID_NEW, ID_DELETE, ID_PLAY, ID_CAPTURE, ID_SETTINGS, ID_SCRIPT, ID_NAME, ID_SAVE}) EnableWindow(Item(id), FALSE);
     Status(L"Идёт запись. Остановить: горячая клавиша записи или стопа");
     Balloon(L"AutoBuy", L"Идёт запись");
@@ -487,11 +492,46 @@ static void TryApplyUpdate() {
 }
 
 // ---------- окна ----------
-static HWND Make(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, DWORD ex = 0) {
-    HWND c = CreateWindowExW(ex, cls, text, style | WS_CHILD | WS_VISIBLE, S(x), S(y), S(w), S(h), parent,
+struct Frame { RECT r; const wchar_t* label; };
+static HICON g_icon;
+
+static HWND Make(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
+    HWND c = CreateWindowExW(0, cls, text, style | WS_CHILD | WS_VISIBLE, S(x), S(y), S(w), S(h), parent,
                              (HMENU)(INT_PTR)id, g_inst, nullptr);
-    SendMessageW(c, WM_SETFONT, (WPARAM)g_font, FALSE);
+    SendMessageW(c, WM_SETFONT, (WPARAM)ui::font, FALSE);
     return c;
+}
+static HWND Btn(HWND parent, const wchar_t* text, int x, int y, int w, int h, int id, ui::Style st = ui::NORMAL,
+                ui::Icon icon = ui::NONE, COLORREF back = ui::BG) {
+    HWND c = Make(parent, L"BUTTON", text, BS_OWNERDRAW | WS_TABSTOP, x, y, w, h, id);
+    ui::Attach(c, st, icon, back);
+    return c;
+}
+static RECT R(int x, int y, int w, int h) { return {S(x), S(y), S(x + w), S(y + h)}; }
+static void Field(HDC dc, int x, int y, int w, const wchar_t* label) {
+    ui::Text(dc, label, R(x, y - 20, w, 16), ui::small, ui::MUTED);
+    ui::Round(dc, R(x, y, w, 36), S(8), ui::PANEL, ui::BORDER);
+}
+// Фон рисуем в память, чтобы не мигал.
+template <class F> static void Paint(HWND h, F draw) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps), mem = CreateCompatibleDC(dc);
+    RECT r;
+    GetClientRect(h, &r);
+    HBITMAP bm = CreateCompatibleBitmap(dc, r.right, r.bottom);
+    HGDIOBJ old = SelectObject(mem, bm);
+    FillRect(mem, &r, ui::Brush(ui::BG));
+    draw(mem);
+    BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bm);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+static LRESULT EditColors(HDC dc) {
+    SetTextColor(dc, ui::TEXT);
+    SetBkColor(dc, ui::PANEL);
+    return (LRESULT)ui::Brush(ui::PANEL);
 }
 static const wchar_t* AUTORUN = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static bool AutoRunOn() {
@@ -510,6 +550,25 @@ static void SetAutoRun(bool on) {
 }
 
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == WM_PAINT) {
+        Paint(h, [](HDC dc) {
+            Field(dc, 24, 40, 432, L"РЕПОЗИТОРИЙ GITHUB  (владелец/имя)");
+            Field(dc, 24, 186, 210, L"КЛАВИША ЗАПИСИ");
+            Field(dc, 246, 186, 210, L"КЛАВИША СТОП");
+            Field(dc, 24, 256, 136, L"ДОПУСК КАРТИНКИ");
+            Field(dc, 172, 256, 136, L"СКОРОСТЬ ПАУЗ, %");
+            Field(dc, 320, 256, 136, L"УДЕРЖАНИЕ, МС");
+        });
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_DRAWITEM) { ui::Draw((DRAWITEMSTRUCT*)l); return TRUE; }
+    if (msg == WM_CTLCOLOREDIT) return EditColors((HDC)w);
+    if (msg == WM_COMMAND && (LOWORD(w) == ID_S_AUTO || LOWORD(w) == ID_S_RUN)) {
+        HWND t = (HWND)l;
+        ui::SetChecked(t, !ui::Checked(t));
+        return 0;
+    }
     if (msg == WM_COMMAND && LOWORD(w) == ID_S_OK) {
         auto num = [&](int id, int lo, int hi) {
             return std::min(hi, std::max(lo, (int)GetDlgItemInt(h, id, nullptr, FALSE)));
@@ -524,14 +583,14 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             return 0;
         }
         g_cfg.repo = repo;
-        g_cfg.autoUpdate = IsDlgButtonChecked(h, ID_S_AUTO) == BST_CHECKED;
+        g_cfg.autoUpdate = ui::Checked(GetDlgItem(h, ID_S_AUTO));
         g_cfg.hkRecord = (int)SendDlgItemMessageW(h, ID_S_REC, HKM_GETHOTKEY, 0, 0);
         g_cfg.hkStop = (int)SendDlgItemMessageW(h, ID_S_STOP, HKM_GETHOTKEY, 0, 0);
         if (!LOBYTE(g_cfg.hkStop)) g_cfg.hkStop = MAKEWORD(VK_F8, 0);
         g_cfg.tolerance = num(ID_S_TOL, 0, 120);
         g_cfg.speed = num(ID_S_SPEED, 10, 1000);
         g_cfg.clickDelay = num(ID_S_DELAY, 1, 2000);
-        SetAutoRun(IsDlgButtonChecked(h, ID_S_RUN) == BST_CHECKED);
+        SetAutoRun(ui::Checked(GetDlgItem(h, ID_S_RUN)));
         SaveSettings();
         DestroyWindow(h);
         return 0;
@@ -550,35 +609,29 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
 }
 static void OpenSettings() {
     if (g_settings || g_playing || g_recording) return;
-    RECT r = {0, 0, S(430), S(336)}, pr;
-    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT r = {0, 0, S(480), S(368)}, pr;
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     AdjustWindowRect(&r, style, FALSE);
     GetWindowRect(g_wnd, &pr);
-    g_settings = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AutoBuySettings", L"Настройки", style, pr.left + S(80), pr.top + S(60),
+    g_settings = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AutoBuySettings", L"Настройки", style, pr.left + S(240), pr.top + S(100),
                                  r.right - r.left, r.bottom - r.top, g_wnd, nullptr, g_inst, nullptr);
     HWND h = g_settings;
-    auto label = [&](const wchar_t* t, int y) { Make(h, L"STATIC", t, 0, 12, y + 4, 200, 20, 0); };
-    auto number = [&](int y, int id, int v) {
-        Make(h, L"EDIT", std::to_wstring(v).c_str(), ES_NUMBER | WS_TABSTOP, 220, y, 90, 24, id, WS_EX_CLIENTEDGE);
+    ui::DarkWindow(h);
+    auto number = [&](int x, int id, int v) {
+        Make(h, L"EDIT", std::to_wstring(v).c_str(), ES_NUMBER | WS_TABSTOP, x, 265, 114, 19, id);
     };
-    label(L"Репозиторий GitHub:", 12);
-    Make(h, L"EDIT", g_cfg.repo.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, 220, 12, 198, 24, ID_S_REPO, WS_EX_CLIENTEDGE);
-    Make(h, L"BUTTON", L"Авто-обновление (запуск и каждые 20 мин)", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 44, 400, 22, ID_S_AUTO);
-    Make(h, L"BUTTON", L"Запускать вместе с Windows (в трее)", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 70, 400, 22, ID_S_RUN);
-    label(L"Клавиша записи:", 104);
-    Make(h, HOTKEY_CLASSW, L"", WS_TABSTOP, 220, 104, 140, 24, ID_S_REC, WS_EX_CLIENTEDGE);
-    label(L"Клавиша СТОП:", 136);
-    Make(h, HOTKEY_CLASSW, L"", WS_TABSTOP, 220, 136, 140, 24, ID_S_STOP, WS_EX_CLIENTEDGE);
-    label(L"Допуск поиска картинки (0–120):", 168);
-    number(168, ID_S_TOL, g_cfg.tolerance);
-    label(L"Скорость пауз, %:", 200);
-    number(200, ID_S_SPEED, g_cfg.speed);
-    label(L"Удержание клика, мс:", 232);
-    number(232, ID_S_DELAY, g_cfg.clickDelay);
-    Make(h, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, 220, 290, 96, 30, ID_S_OK);
-    Make(h, L"BUTTON", L"Отмена", WS_TABSTOP, 322, 290, 96, 30, ID_S_CANCEL);
-    CheckDlgButton(h, ID_S_AUTO, g_cfg.autoUpdate ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(h, ID_S_RUN, AutoRunOn() ? BST_CHECKED : BST_UNCHECKED);
+    Make(h, L"EDIT", g_cfg.repo.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, 36, 49, 408, 19, ID_S_REPO);
+    HWND au = Btn(h, L"Авто-обновление: при запуске и каждые 20 мин", 24, 92, 432, 28, ID_S_AUTO, ui::TOGGLE);
+    HWND run = Btn(h, L"Запускать вместе с Windows (в трее)", 24, 126, 432, 28, ID_S_RUN, ui::TOGGLE);
+    Make(h, L"AutoBuyKey", L"", WS_TABSTOP, 36, 195, 186, 19, ID_S_REC);
+    Make(h, L"AutoBuyKey", L"", WS_TABSTOP, 258, 195, 186, 19, ID_S_STOP);
+    number(35, ID_S_TOL, g_cfg.tolerance);
+    number(183, ID_S_SPEED, g_cfg.speed);
+    number(331, ID_S_DELAY, g_cfg.clickDelay);
+    Btn(h, L"Отмена", 228, 316, 108, 36, ID_S_CANCEL);
+    Btn(h, L"Сохранить", 348, 316, 108, 36, ID_S_OK, ui::PRIMARY);
+    ui::SetChecked(au, g_cfg.autoUpdate != 0);
+    ui::SetChecked(run, AutoRunOn());
     SendDlgItemMessageW(h, ID_S_REC, HKM_SETHOTKEY, g_cfg.hkRecord, 0);
     SendDlgItemMessageW(h, ID_S_STOP, HKM_SETHOTKEY, g_cfg.hkStop, 0);
     // Пока открыты настройки, горячие клавиши не должны перехватываться.
@@ -609,40 +662,93 @@ static void TrayMenu() {
     DestroyMenu(m);
 }
 
-static const wchar_t* HELP =
-    L"Команды:  CLICK x y [R]   WAIT мс   KEY ENTER   MOVE x y   WHEEL -120\r\n"
-    L"FINDCLICK img1.png 5000 — ждать картинку и кликнуть   WAITIMG img1.png 5000\r\n"
-    L"IFIMG / IFNOIMG img1.png … ELSE … END     REPEAT 10 … END     STOP";
+static const wchar_t* CHIPS[][2] = {
+    {L"Клик", L"CLICK 500 500\r\n"},
+    {L"Пауза", L"WAIT 500\r\n"},
+    {L"Клавиша", L"KEY ENTER\r\n"},
+    {L"Найти и кликнуть", L"FINDCLICK img1.png 5000\r\n"},
+    {L"Если картинка", L"IFIMG img1.png\r\n\r\nELSE\r\n\r\nEND\r\n"},
+    {L"Повторить", L"REPEAT 10\r\n\r\nEND\r\n"},
+    {L"Стоп", L"STOP\r\n"}};
 
 static void Build(HWND h) {
-    Make(h, L"LISTBOX", L"", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP, 10, 10, 180, 396, ID_LIST, WS_EX_CLIENTEDGE);
-    Make(h, L"BUTTON", L"Новый", WS_TABSTOP, 10, 412, 87, 30, ID_NEW);
-    Make(h, L"BUTTON", L"Удалить", WS_TABSTOP, 103, 412, 87, 30, ID_DELETE);
-    Make(h, L"STATIC", L"Название:", 0, 202, 14, 70, 20, 0);
-    Make(h, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 274, 10, 200, 24, ID_NAME, WS_EX_CLIENTEDGE);
-    Make(h, L"STATIC", L"Клавиша:", 0, 486, 14, 66, 20, 0);
-    Make(h, HOTKEY_CLASSW, L"", WS_TABSTOP, 554, 10, 110, 24, ID_HOTKEY, WS_EX_CLIENTEDGE);
-    Make(h, L"STATIC", L"Повторов (0=∞):", 0, 676, 14, 110, 20, 0);
-    Make(h, L"EDIT", L"1", ES_NUMBER | WS_TABSTOP, 788, 10, 62, 24, ID_REPEAT, WS_EX_CLIENTEDGE);
-    HWND e = Make(h, L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | ES_AUTOHSCROLL | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
-                  202, 42, 648, 300, ID_SCRIPT, WS_EX_CLIENTEDGE);
-    SendMessageW(e, WM_SETFONT, (WPARAM)g_mono, FALSE);
+    using namespace ui;
+    HWND list = Make(h, L"LISTBOX", L"", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
+                     12, 104, 216, 366, ID_LIST);
+    SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
+    Btn(h, L"Новый макрос", 16, 482, 208, 36, ID_NEW, PRIMARY, PLUS, SIDE);
+    Btn(h, L"Удалить", 16, 526, 100, 34, ID_DELETE, DANGER, NONE, SIDE);
+    Btn(h, L"Настройки", 124, 526, 100, 34, ID_SETTINGS, NORMAL, NONE, SIDE);
+
+    Make(h, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 268, 49, 324, 19, ID_NAME);
+    Make(h, L"AutoBuyKey", L"", WS_TABSTOP, 628, 49, 148, 19, ID_HOTKEY);
+    Make(h, L"EDIT", L"1", ES_NUMBER | WS_TABSTOP, 812, 49, 120, 19, ID_REPEAT);
+
+    Btn(h, L"Пуск", 256, 88, 116, 38, ID_PLAY, PRIMARY, PLAY);
+    Btn(h, L"Стоп", 382, 88, 94, 38, ID_STOP, NORMAL, STOP);
+    Btn(h, L"Запись", 486, 88, 140, 38, ID_RECORD, NORMAL, RECORD);
+    Btn(h, L"Вырезать картинку", 636, 88, 182, 38, ID_CAPTURE);
+    Btn(h, L"Сохранить", 828, 88, 116, 38, ID_SAVE);
+
+    HWND e = Make(h, L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | ES_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP,
+                  270, 150, 662, 320, ID_SCRIPT);
+    SetWindowTheme(e, L"DarkMode_Explorer", nullptr);
+    SendMessageW(e, WM_SETFONT, (WPARAM)ui::mono, FALSE);
     SendMessageW(e, EM_SETLIMITTEXT, 4 * 1024 * 1024, 0);
-    Make(h, L"STATIC", HELP, 0, 202, 348, 648, 56, ID_HELPTEXT);
-    Make(h, L"BUTTON", L"● Запись", WS_TABSTOP, 202, 412, 120, 30, ID_RECORD);
-    Make(h, L"BUTTON", L"► Пуск", WS_TABSTOP, 328, 412, 80, 30, ID_PLAY);
-    Make(h, L"BUTTON", L"■ Стоп", WS_TABSTOP, 414, 412, 80, 30, ID_STOP);
-    Make(h, L"BUTTON", L"Вырезать картинку", WS_TABSTOP, 500, 412, 140, 30, ID_CAPTURE);
-    Make(h, L"BUTTON", L"Сохранить", WS_TABSTOP, 646, 412, 98, 30, ID_SAVE);
-    Make(h, L"BUTTON", L"Настройки", WS_TABSTOP, 750, 412, 100, 30, ID_SETTINGS);
-    Make(h, L"STATIC", L"", SS_NOPREFIX | SS_ENDELLIPSIS, 10, 456, 680, 20, ID_STATUS);
-    Make(h, L"BUTTON", L"Проверить обновления", WS_TABSTOP, 694, 450, 156, 28, ID_UPDATE);
+
+    const int widths[] = {62, 66, 82, 146, 128, 92, 56};
+    for (int i = 0, x = 256; i < 7; x += widths[i] + 8, ++i)
+        Btn(h, CHIPS[i][0], x, 490, widths[i], 28, ID_CHIP + i, CHIP);
+
+    Make(h, L"STATIC", L"", SS_NOPREFIX | SS_ENDELLIPSIS, 282, 542, 450, 20, ID_STATUS);
+    Btn(h, L"Проверить обновления", 752, 532, 192, 36, ID_UPDATE);
+}
+
+static void PaintMain(HDC dc) {
+    RECT side = R(0, 0, 240, 580);
+    FillRect(dc, &side, ui::Brush(ui::SIDE));
+    DrawIconEx(dc, S(18), S(18), g_icon, S(40), S(40), 0, nullptr, DI_NORMAL);
+    ui::Text(dc, L"AutoBuy", R(68, 16, 160, 26), ui::title, ui::TEXT);
+    ui::Text(dc, L"сборка " + std::to_wstring(APP_BUILD), R(69, 42, 160, 16), ui::small, ui::MUTED);
+    ui::Text(dc, L"МАКРОСЫ", R(20, 80, 200, 16), ui::small, ui::MUTED);
+    Field(dc, 256, 40, 348, L"НАЗВАНИЕ");
+    Field(dc, 616, 40, 172, L"КЛАВИША ЗАПУСКА");
+    Field(dc, 800, 40, 144, L"ПОВТОРЫ (0 = ∞)");
+    ui::Round(dc, R(256, 138, 688, 342), S(10), ui::PANEL, ui::BORDER);
+    ui::Round(dc, R(256, 532, 484, 36), S(10), ui::SIDE, ui::BORDER);
+    COLORREF dot = g_recording ? ui::RED : g_playing ? ui::ACCENT2 : ui::GREEN;
+    ui::Round(dc, R(268, 546, 8, 8), S(4), dot, dot);
+}
+
+static void DrawMacro(const DRAWITEMSTRUCT* d) {
+    FillRect(d->hDC, &d->rcItem, ui::Brush(ui::SIDE));
+    if (d->itemID >= g_macros.size()) return;
+    const Macro& m = g_macros[d->itemID];
+    RECT r = d->rcItem;
+    InflateRect(&r, -S(2), -S(3));
+    bool sel = (d->itemState & ODS_SELECTED) != 0;
+    if (sel) {
+        ui::Round(d->hDC, r, S(8), ui::RAISED, ui::BORDER);
+        ui::Round(d->hDC, {r.left + S(1), r.top + S(9), r.left + S(5), r.bottom - S(9)}, S(2), ui::ACCENT, ui::ACCENT);
+    }
+    ui::Text(d->hDC, m.name, {r.left + S(16), r.top, r.right - S(62), r.bottom}, sel ? ui::bold : ui::font, sel ? ui::TEXT : ui::MUTED);
+    ui::Text(d->hDC, ui::KeyName(m.hotkey), {r.right - S(58), r.top, r.right - S(8), r.bottom}, ui::small, ui::MUTED,
+             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 }
 
 static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     static UINT taskbar = RegisterWindowMessageW(L"TaskbarCreated");
     if (msg == taskbar) { Shell_NotifyIconW(NIM_ADD, &g_nid); return 0; }
     switch (msg) {
+    case WM_PAINT: Paint(h, PaintMain); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_MEASUREITEM: ((MEASUREITEMSTRUCT*)l)->itemHeight = S(42); return TRUE;
+    case WM_DRAWITEM:
+        if (w == ID_LIST) DrawMacro((DRAWITEMSTRUCT*)l);
+        else ui::Draw((DRAWITEMSTRUCT*)l);
+        return TRUE;
+    case WM_CTLCOLORLISTBOX: return (LRESULT)ui::Brush(ui::SIDE);
+    case WM_CTLCOLOREDIT: return EditColors((HDC)w);
     case WM_CREATE:
         g_wnd = h;
         Build(h);
@@ -687,6 +793,9 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         else if (id == ID_UPDATE) StartUpdateCheck(true);
         else if (id == ID_T_OPEN) ShowMain();
         else if (id == ID_T_EXIT) { StopRecord(); Commit(); DestroyWindow(h); }
+        else if (id >= ID_CHIP && id < ID_CHIP + 7) {
+            if (g_cur >= 0 && !g_recording) { InsertText(CHIPS[id - ID_CHIP][1]); SetFocus(Item(ID_SCRIPT)); }
+        }
         else if (id >= ID_T_MACRO && id < ID_T_MACRO + 30) Play(id - ID_T_MACRO);
         return 0;
     }
@@ -720,7 +829,13 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     }
     case WM_TIMER:
         if (w == 1) StartUpdateCheck(false);
-        else TryApplyUpdate();   // отложенное обновление
+        else if (w == 3) {
+            int vk = LOBYTE(g_cfg.hkStop);
+            if (!g_stopOk && (g_playing || g_recording) && (GetAsyncKeyState(vk) & 0x8000)) {
+                g_player.stop = true;
+                StopRecord();
+            }
+        } else TryApplyUpdate();   // отложенное обновление
         return 0;
     case WM_TRAY:
         if (LOWORD(l) == WM_LBUTTONUP || LOWORD(l) == WM_LBUTTONDBLCLK) ShowMain();
@@ -741,8 +856,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         Commit();
         return TRUE;
     case WM_CTLCOLORSTATIC:
-        SetBkMode((HDC)w, TRANSPARENT);
-        return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+        if (GetDlgCtrlID((HWND)l) != ID_STATUS) return EditColors((HDC)w);   // неактивные поля ввода
+        SetTextColor((HDC)w, ui::TEXT);
+        SetBkColor((HDC)w, ui::SIDE);
+        return (LRESULT)ui::Brush(ui::SIDE);
     case WM_DESTROY:
         g_player.stop = true;
         if (g_thread.joinable()) g_thread.join();
@@ -782,16 +899,21 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     InitCommonControlsEx(&icc);
 
     HDC dc = GetDC(nullptr);
-    g_scale = GetDeviceCaps(dc, LOGPIXELSX) / 96.0;
+    ui::scale = GetDeviceCaps(dc, LOGPIXELSX) / 96.0;
     ReleaseDC(nullptr, dc);
-    g_font = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    g_mono = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+    ui::Init();
+    // Тёмные полосы прокрутки и меню трея (Windows 10 1903+).
+    if (HMODULE ux = LoadLibraryW(L"uxtheme.dll")) {
+        typedef int(WINAPI * SetMode)(int);
+        if (auto set = reinterpret_cast<SetMode>(reinterpret_cast<void*>(GetProcAddress(ux, MAKEINTRESOURCEA(135))))) set(2);
+    }
+    g_icon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 256, 256, 0);
 
     WNDCLASSW wc = {};
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    wc.hbrBackground = ui::Brush(ui::BG);
     wc.lpfnWndProc = MainProc;
     wc.lpszClassName = L"AutoBuyMain";
     RegisterClassW(&wc);
@@ -803,20 +925,26 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     wc.hCursor = LoadCursor(nullptr, IDC_CROSS);
     RegisterClassW(&wc);
 
+    wc.lpfnWndProc = ui::KeyProc;
+    wc.lpszClassName = L"AutoBuyKey";
+    wc.hCursor = LoadCursor(nullptr, IDC_HAND);
+    RegisterClassW(&wc);
+
     LoadSettings();
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT r = {0, 0, S(860), S(488)};
+    RECT r = {0, 0, S(960), S(580)};
     AdjustWindowRect(&r, style, FALSE);
-    std::wstring title = L"AutoBuy — сборка " + std::to_wstring(APP_BUILD);
+    std::wstring title = L"AutoBuy";
     CreateWindowExW(0, L"AutoBuyMain", title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
                     nullptr, nullptr, inst, nullptr);
+    ui::DarkWindow(g_wnd);
 
     g_nid.cbSize = sizeof g_nid;
     g_nid.hWnd = g_wnd;
     g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAY;
-    g_nid.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    g_nid.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     lstrcpynW(g_nid.szTip, L"AutoBuy", 128);
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 
@@ -824,12 +952,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     FillList();
     ShowMacro(g_macros.empty() ? -1 : 0);
     if (g_macros.empty()) NewMacro();
+    Status(L"Готово к работе");
     RegisterAll();
     if (!tray) ShowWindow(g_wnd, SW_SHOW);
     if (updated) Status(L"Обновлено до сборки " + std::to_wstring(APP_BUILD));
 
     SetTimer(g_wnd, 1, 20 * 60 * 1000, nullptr);
     SetTimer(g_wnd, 2, 5000, nullptr);
+    SetTimer(g_wnd, 3, 30, nullptr);
     StartUpdateCheck(false);
 
     MSG msg;
